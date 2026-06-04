@@ -80,7 +80,7 @@ mkdir -p "$SCRIPT_DIR/logs"
 cd "$SCRIPT_DIR"
 "$VENV" dashboard/web_dashboard.py \
   --api   http://localhost:8000 \
-  --store ST1008 \
+  --store "$STORE_ID_DETECTED" \
   --port  8001 \
   >> "$SCRIPT_DIR/logs/dashboard.log" 2>&1 &
 DASH_PID=$!

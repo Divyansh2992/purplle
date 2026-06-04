@@ -13,6 +13,16 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV="$SCRIPT_DIR/.venv/bin/python3"
 
+# Auto-detect store ID from store_layout.json — never hardcoded
+STORE_ID_AUTO=$( python3 -c "
+import json,sys
+try:
+    d=json.load(open('$SCRIPT_DIR/data/store_layout.json'))
+    print(d['stores'][0]['store_id'])
+except:
+    print('unknown')
+" 2>/dev/null || echo 'unknown')
+
 # Load .env
 if [ -f "$SCRIPT_DIR/.env" ]; then
     set -o allexport
@@ -147,39 +157,39 @@ print(f'    status={d[\"status\"]}  stores={[s[\"store_id\"] for s in d[\"stores
 sleep 0.5
 
 # /metrics
-echo -e "  ${CYAN}GET /stores/ST1008/metrics${RESET}"
-curl -s http://localhost:8000/stores/ST1008/metrics | python3 -c "
+echo -e "  ${CYAN}GET /stores/$STORE_ID_AUTO/metrics${RESET}"
+curl -s http://localhost:8000/stores/$STORE_ID_AUTO/metrics | python3 -c "
 import json,sys; d=json.load(sys.stdin)
 print(f'    unique_visitors={d[\"unique_visitors\"]}  conversion={d[\"conversion_rate\"]:.1%}  abandonment={d[\"abandonment_rate\"]:.1%}')" 2>/dev/null
 sleep 0.5
 
 # /funnel
-echo -e "  ${CYAN}GET /stores/ST1008/funnel${RESET}"
-curl -s http://localhost:8000/stores/ST1008/funnel | python3 -c "
+echo -e "  ${CYAN}GET /stores/$STORE_ID_AUTO/funnel${RESET}"
+curl -s http://localhost:8000/stores/$STORE_ID_AUTO/funnel | python3 -c "
 import json,sys; d=json.load(sys.stdin)
 for s in d['stages']:
     print(f'    {s[\"stage\"]:15s} {s[\"count\"]:2d} people  drop={s[\"drop_off_pct\"]:.0f}%')" 2>/dev/null
 sleep 0.5
 
 # /heatmap
-echo -e "  ${CYAN}GET /stores/ST1008/heatmap${RESET}"
-curl -s http://localhost:8000/stores/ST1008/heatmap | python3 -c "
+echo -e "  ${CYAN}GET /stores/$STORE_ID_AUTO/heatmap${RESET}"
+curl -s http://localhost:8000/stores/$STORE_ID_AUTO/heatmap | python3 -c "
 import json,sys; d=json.load(sys.stdin)
 for z in sorted(d['zones'],key=lambda x:-x['normalised_score'])[:4]:
     print(f'    {z[\"zone_id\"]:28s} {z[\"visit_frequency\"]} visitors  score={z[\"normalised_score\"]:.0f}')" 2>/dev/null
 sleep 0.5
 
 # /anomalies
-echo -e "  ${CYAN}GET /stores/ST1008/anomalies${RESET}"
-curl -s http://localhost:8000/stores/ST1008/anomalies | python3 -c "
+echo -e "  ${CYAN}GET /stores/$STORE_ID_AUTO/anomalies${RESET}"
+curl -s http://localhost:8000/stores/$STORE_ID_AUTO/anomalies | python3 -c "
 import json,sys; d=json.load(sys.stdin)
 n=len(d['active_anomalies'])
 print(f'    active_anomalies={n} ({'NONE — store operating normally' if n==0 else str(d[\"active_anomalies\"][:1])})')" 2>/dev/null
 sleep 0.5
 
 # /pos
-echo -e "  ${CYAN}GET /stores/ST1008/pos${RESET}"
-curl -s http://localhost:8000/stores/ST1008/pos | python3 -c "
+echo -e "  ${CYAN}GET /stores/$STORE_ID_AUTO/pos${RESET}"
+curl -s http://localhost:8000/stores/$STORE_ID_AUTO/pos | python3 -c "
 import json,sys; d=json.load(sys.stdin)
 print(f'    orders={d[\"total_orders\"]}  revenue=Rs{d[\"total_revenue_inr\"]:,.0f}  top_brand={d[\"top_brands\"][0][\"brand\"]}')" 2>/dev/null
 sleep 1
@@ -193,7 +203,7 @@ header "STEP 5 — Live Dashboard"
 step "Starting dashboard at http://localhost:8001 ..."
 lsof -ti:8001 | xargs kill -9 2>/dev/null
 cd "$SCRIPT_DIR"
-"$VENV" dashboard/web_dashboard.py --api http://localhost:8000 --store ST1008 --port 8001 &
+"$VENV" dashboard/web_dashboard.py --api http://localhost:8000 --store $STORE_ID_AUTO --port 8001 &
 DASH_PID=$!
 sleep 2
 echo -e "  ${GREEN}Dashboard live at: http://localhost:8001${RESET}"

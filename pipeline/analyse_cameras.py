@@ -47,7 +47,7 @@ from emit import (
 )
 from cross_camera_reid import CrossCameraReID, compute_vsig as _compute_vsig_reid
 
-STORE_ID        = "ST1008"
+STORE_ID        = ""   # set at runtime from store_layout.json — never hardcoded
 CLIP_START_TS   = None
 CONF_THRESHOLD  = 0.45   # higher confidence = fewer false detections
 STAFF_V_MAX     = 70     # HSV Value threshold for dark uniform

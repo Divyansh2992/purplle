@@ -7,6 +7,16 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV="$SCRIPT_DIR/.venv/bin/python3"
 
+# Auto-detect store ID from store_layout.json — never hardcoded
+STORE_ID_AUTO=$( python3 -c "
+import json,sys
+try:
+    d=json.load(open('$SCRIPT_DIR/data/store_layout.json'))
+    print(d['stores'][0]['store_id'])
+except:
+    print('unknown')
+" 2>/dev/null || echo 'unknown')
+
 PASS=0; FAIL=0
 ok()   { echo "  ✅  $1"; PASS=$((PASS+1)); }
 fail() { echo "  ❌  $1"; FAIL=$((FAIL+1)); }
@@ -50,13 +60,13 @@ echo "── API Endpoints ─────────────────�
 if curl -sf http://localhost:8000/health > /dev/null 2>&1; then
     ok "API is running at localhost:8000"
 
-    for ep in "/stores/ST1008/metrics" "/stores/ST1008/funnel" "/stores/ST1008/heatmap" "/stores/ST1008/anomalies" "/health"; do
+    for ep in "/stores/$STORE_ID_AUTO/metrics" "/stores/$STORE_ID_AUTO/funnel" "/stores/$STORE_ID_AUTO/heatmap" "/stores/$STORE_ID_AUTO/anomalies" "/health"; do
         code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:8000$ep" 2>/dev/null)
         [ "$code" = "200" ] && ok "$ep → 200" || fail "$ep → $code"
     done
 
     # Check metrics has non-zero visitors
-    visitors=$(curl -s http://localhost:8000/stores/ST1008/metrics 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['total_entries'])" 2>/dev/null)
+    visitors=$(curl -s http://localhost:8000/stores/$STORE_ID_AUTO/metrics 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['total_entries'])" 2>/dev/null)
     [ "${visitors:-0}" -gt 0 ] && ok "Metrics: total_entries=$visitors (non-zero)" || warn "Metrics: total_entries=0 (no events ingested yet)"
 else
     fail "API not running — start with: bash start.sh"
