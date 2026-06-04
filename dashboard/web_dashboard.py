@@ -635,16 +635,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    import os
     global API_URL, STORE_ID
     parser = argparse.ArgumentParser()
-    parser.add_argument("--api",   default="http://localhost:8000")
-    parser.add_argument("--store", default="ST1008")
-    parser.add_argument("--port",  type=int, default=8001)
+    parser.add_argument("--api",   default=os.getenv("API_URL", "http://localhost:8000"))
+    parser.add_argument("--store", default=os.getenv("STORE_ID", "ST1008"))
+    parser.add_argument("--port",  type=int, default=int(os.getenv("PORT", "8001")))
     args = parser.parse_args()
     API_URL  = args.api
     STORE_ID = args.store
     server = HTTPServer(("0.0.0.0", args.port), Handler)
-    print(f"Dashboard → http://localhost:{args.port}")
+    print(f"Dashboard → http://0.0.0.0:{args.port}  (API: {API_URL})")
     server.serve_forever()
 
 

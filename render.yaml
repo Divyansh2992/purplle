@@ -1,0 +1,30 @@
+services:
+  # ── 1. FastAPI Backend ─────────────────────────────────────
+  - type: web
+    name: store-intelligence-api
+    runtime: python
+    rootDir: app
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
+    envVars:
+      - key: DATABASE_URL
+        value: sqlite+aiosqlite:///./store_intelligence.db
+      - key: POS_FILE
+        value: /opt/render/project/src/data/pos_transactions.jsonl
+      - key: PYTHON_VERSION
+        value: "3.11.0"
+    disk:
+      name: db-disk
+      mountPath: /opt/render/project/src/app
+      sizeGB: 1
+
+  # ── 2. Dashboard ───────────────────────────────────────────
+  - type: web
+    name: store-intelligence-dashboard
+    runtime: python
+    rootDir: dashboard
+    buildCommand: echo "no build needed"
+    startCommand: python web_dashboard.py --api https://store-intelligence-api.onrender.com --store ST1008 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.0"
