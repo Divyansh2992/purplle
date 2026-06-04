@@ -1,0 +1,75 @@
+# ============================================================
+# Store Intelligence — .gitignore
+# ============================================================
+
+# ── Secrets (NEVER commit) ────────────────────────────────────
+.env
+.env.local
+.env.*.local
+# Keep the example file
+!.env.example
+
+# ── Videos folder (too large, store locally only) ────────────
+videos/
+
+# ── Data folder (all contents — generated or confidential) ────
+data/
+
+# ── Database ──────────────────────────────────────────────────
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+app/store_intelligence.db
+
+# ── ML model weights (large, auto-downloaded) ─────────────────
+*.pt
+*.onnx
+*.engine
+
+# ── Python ───────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ── Logs ─────────────────────────────────────────────────────
+logs/
+*.log
+!docs/*.md
+
+# ── OS files ─────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+desktop.ini
+
+# ── IDE ───────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Tests cache ───────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ── Temporary ────────────────────────────────────────────────
+*.tmp
+*.temp
+*.bak

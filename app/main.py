@@ -1,0 +1,169 @@
+"""
+FastAPI entrypoint — Store Intelligence API.
+
+Endpoints:
+  POST /events/ingest
+  GET  /stores/{store_id}/metrics
+  GET  /stores/{store_id}/funnel
+  GET  /stores/{store_id}/heatmap
+  GET  /stores/{store_id}/anomalies
+  GET  /health
+"""
+
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager
+
+# Load .env from project root
+try:
+    from dotenv import load_dotenv
+    import os as _os
+    load_dotenv(_os.path.join(_os.path.dirname(__file__), '..', '.env'), override=False)
+except ImportError:
+    pass
+
+from fastapi import FastAPI, Depends, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import SQLAlchemyError
+
+from database import get_db, init_db
+from models import IngestRequest, IngestResponse, StoreMetrics, FunnelResponse, HeatmapResponse, AnomalyResponse, HealthResponse
+from ingestion import ingest_events, ingest_raw_events
+from metrics import get_store_metrics
+from daily_metrics import get_metrics_by_date
+from pos_summary import get_pos_summary
+from funnel import get_funnel
+from heatmap import get_heatmap
+from anomalies import get_anomalies
+from health import get_health
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='{"time":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","message":"%(message)s"}',
+)
+logger = logging.getLogger("store-api")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    logger.info("Database initialised")
+    yield
+
+
+app = FastAPI(
+    title="Store Intelligence API",
+    description="Real-time retail analytics from CCTV footage",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ── Middleware: structured request logging ────────────────────────────────────
+
+@app.middleware("http")
+async def logging_middleware(request: Request, call_next):
+    trace_id = str(uuid.uuid4())[:8]
+    request.state.trace_id = trace_id
+    start = time.perf_counter()
+
+    try:
+        response: Response = await call_next(request)
+    except Exception as exc:
+        logger.error(
+            '{"trace_id":"%s","endpoint":"%s","error":"%s"}',
+            trace_id, request.url.path, str(exc),
+        )
+        raise
+
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    store_id = request.path_params.get("store_id", "-")
+
+    logger.info(
+        "trace_id=%s store_id=%s endpoint=%s method=%s status=%s latency_ms=%s",
+        trace_id, store_id, request.url.path, request.method,
+        response.status_code, latency_ms,
+    )
+    response.headers["X-Trace-Id"] = trace_id
+    return response
+
+
+# ── Global exception handler ─────────────────────────────────────────────────
+
+@app.exception_handler(SQLAlchemyError)
+async def db_error_handler(request: Request, exc: SQLAlchemyError):
+    logger.error("Database error on %s: %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=503,
+        content={"error": "database_unavailable", "detail": "Service temporarily unavailable."},
+    )
+
+
+@app.exception_handler(Exception)
+async def generic_error_handler(request: Request, exc: Exception):
+    logger.error("Unhandled error on %s: %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=500,
+        content={"error": "internal_error", "detail": "An unexpected error occurred."},
+    )
+
+
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+@app.post("/events/ingest", response_model=IngestResponse)
+async def ingest(payload: IngestRequest, db=Depends(get_db)):
+    return await ingest_events(payload.events, db)
+
+
+@app.post("/events/ingest/raw")
+async def ingest_raw(payload: dict, db=Depends(get_db)):
+    """
+    Accept new-format events directly from the pipeline (JSONL schema).
+    Normalises to DB format and stores. Idempotent by event_id/queue_event_id.
+    """
+    return await ingest_raw_events(payload.get("events", []), db)
+
+
+@app.get("/stores/{store_id}/metrics", response_model=StoreMetrics)
+async def metrics(store_id: str, db=Depends(get_db)):
+    return await get_store_metrics(store_id, db)
+
+
+@app.get("/stores/{store_id}/funnel", response_model=FunnelResponse)
+async def funnel(store_id: str, db=Depends(get_db)):
+    return await get_funnel(store_id, db)
+
+
+@app.get("/stores/{store_id}/heatmap", response_model=HeatmapResponse)
+async def heatmap(store_id: str, db=Depends(get_db)):
+    return await get_heatmap(store_id, db)
+
+
+@app.get("/stores/{store_id}/anomalies", response_model=AnomalyResponse)
+async def anomalies(store_id: str, db=Depends(get_db)):
+    return await get_anomalies(store_id, db)
+
+
+@app.get("/stores/{store_id}/daily", response_model=None)
+async def daily(store_id: str, db=Depends(get_db)):
+    """Per-date breakdown — one entry per recording date."""
+    return {"store_id": store_id, "dates": await get_metrics_by_date(store_id, db)}
+
+
+@app.get("/stores/{store_id}/pos", response_model=None)
+async def pos(store_id: str):
+    return get_pos_summary(store_id)
+
+
+@app.get("/health", response_model=HealthResponse)
+async def health(db=Depends(get_db)):
+    return await get_health(db)

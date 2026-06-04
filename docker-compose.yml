@@ -1,0 +1,83 @@
+version: "3.9"
+
+services:
+  api:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:////data/store_intelligence.db
+      - POS_FILE=/events/pos_transactions.jsonl
+      - POS_CSV=/events/Brigade_Bangalore_10_April_26.csv
+    volumes:
+      - db_data:/data
+      - ./data:/events:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ingest:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ./data:/events:ro
+      - ./app:/app:ro
+    environment:
+      - API_URL=http://api:8000
+    command: >
+      sh -c "
+        pip install httpx --quiet &&
+        python - <<'PYEOF'
+import json, time, httpx, os
+
+api = os.getenv('API_URL', 'http://api:8000')
+events_file = '/events/events.jsonl'
+
+print('Waiting for API...')
+for _ in range(30):
+    try:
+        r = httpx.get(f'{api}/health', timeout=3)
+        if r.status_code == 200:
+            break
+    except Exception:
+        pass
+    time.sleep(2)
+
+print('Ingesting events...')
+events = [json.loads(l) for l in open(events_file) if l.strip()]
+accepted = 0
+for i in range(0, len(events), 500):
+    batch = events[i:i+500]
+    r = httpx.post(f'{api}/events/ingest', json={'events': batch}, timeout=30)
+    res = r.json()
+    accepted += res.get('accepted', 0)
+    print(f'  batch {i//500+1}: accepted={res[\"accepted\"]} duplicate={res[\"duplicate\"]}')
+
+print(f'Done. Total accepted: {accepted}')
+PYEOF
+      "
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: "no"
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    environment:
+      - API_URL=http://api:8000
+      - STORE_ID=ST1008
+    ports:
+      - "8001:8001"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db_data:
