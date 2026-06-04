@@ -45,6 +45,7 @@ from emit import (
     build_entry_event, build_zone_event, build_queue_event,
     EventEmitter, age_bucket,
 )
+from cross_camera_reid import CrossCameraReID, compute_vsig as _compute_vsig_reid
 
 STORE_ID        = "ST1008"
 CLIP_START_TS   = None
@@ -129,6 +130,7 @@ def analyse_clip(
     zones: list,
     model: YOLO,
     clip_start_ts: str = "2026-04-10T14:38:00Z",
+    reid_store: "CrossCameraReID | None" = None,
 ) -> list[dict]:
     """Return list of events from a single clip."""
     cap = cv2.VideoCapture(video_path)
@@ -146,6 +148,10 @@ def analyse_clip(
     events        = []
     tracks        = {}
     exited_sigs: list[tuple[str, int, np.ndarray]] = []
+    entered_ids: set[str] = set()   # Fix 1: prevent same visitor_id entering twice
+    recent_entries: list[tuple[str, float]] = []  # Fix 4: (id_token, timestamp_s) for group detection
+    GROUP_WINDOW_S = 3.0   # people entering within 3s = same group
+    group_counter  = 0     # incrementing group number
 
     # Sample 3 frames (25%, 50%, 75%) for uniform color detection
     sample_frames = []
@@ -230,7 +236,18 @@ def analyse_clip(
                         if best_dist < REENTRY_DIST and best_vid:
                             is_reentry, reentry_vid = True, best_vid
 
-                    id_token = reentry_vid if is_reentry else f"ID_{60000 + tid}"
+                    if is_reentry and reentry_vid:
+                        id_token = reentry_vid
+                    elif camera_type in ("floor", "billing") and reid_store is not None:
+                        # Cross-camera Re-ID: match against known entry signatures
+                        fallback = f"ID_{60000 + tid}"
+                        id_token, was_matched = reid_store.get_or_create(
+                            camera_id, tid, vsig, fallback
+                        )
+                        if was_matched:
+                            print(f"    ✓ Re-ID: track {tid} on {camera_id} matched to {id_token}")
+                    else:
+                        id_token = f"ID_{60000 + tid}"
 
                     # Age / gender prediction (new track only)
                     gender, age, face_hidden = age_gender.predict(tid, frame, bbox, frame_idx)
@@ -240,6 +257,8 @@ def analyse_clip(
                         "first_frame":      frame_idx,
                         "last_frame":       frame_idx,
                         "is_staff":         staff_flag,
+                        "staff_votes":      1 if staff_flag else 0,
+                        "total_votes":      1,
                         "current_zone":     None,
                         "zone_enter_frame": None,
                         "zone_enter_ts":    None,
@@ -249,8 +268,9 @@ def analyse_clip(
                         "face_hidden":      face_hidden,
                         "cx":               cx,
                         "cy":               cy,
-                        "cy_history":       [cy],   # for directional crossing check
-                        "entered":          False,  # ENTRY event already emitted?
+                        "cy_history":       [cy],
+                        "entered":          False,
+                        "exited":           False,
                         "entry_ts":         None,
                     }
                     # NOTE: ENTRY is NOT emitted here — deferred until
@@ -259,15 +279,23 @@ def analyse_clip(
                     tracks[tid]["last_frame"] = frame_idx
                     tracks[tid]["cx"] = cx
                     tracks[tid]["cy"] = cy
-                    # Maintain centroid history (capped at CY_HISTORY_LEN)
                     tracks[tid]["cy_history"].append(cy)
                     if len(tracks[tid]["cy_history"]) > CY_HISTORY_LEN:
                         tracks[tid]["cy_history"].pop(0)
                     new_sig = _visual_sig(frame, bbox)
                     if new_sig is not None:
                         tracks[tid]["vsig"] = new_sig
-                    if staff_flag:
-                        tracks[tid]["is_staff"] = True
+                        # Keep entry camera signatures fresh in ReID store
+                        if (camera_type == "entry" and reid_store is not None
+                                and tracks[tid].get("entered")):
+                            reid_store.update_signature(tracks[tid]["id_token"], new_sig)
+
+                    # Fix staff: multi-frame voting — accumulate staff_votes
+                    # A track is staff if >50% of its classifications say STAFF
+                    tracks[tid]["staff_votes"] = tracks[tid].get("staff_votes", 0) + (1 if staff_flag else 0)
+                    tracks[tid]["total_votes"] = tracks[tid].get("total_votes", 0) + 1
+                    vote_ratio = tracks[tid]["staff_votes"] / max(1, tracks[tid]["total_votes"])
+                    tracks[tid]["is_staff"] = vote_ratio > 0.5
 
                 # ── Deferred ENTRY check (entry cam only) ────────────────
                 state = tracks[tid]
@@ -293,19 +321,43 @@ def analyse_clip(
                         near_outside = threshold_y < start_y < threshold_y + zone_margin and end_y < threshold_y
 
                         if crossed or (in_zone and moved_in) or near_outside:
+                            id_tok = state["id_token"]
+
+                            # Fix 1: Skip if this visitor already entered (prevents fragmentation duplicates)
+                            if id_tok in entered_ids:
+                                continue
+
+                            entered_ids.add(id_tok)
                             state["entered"]  = True
                             state["entry_ts"] = ts
+                            # Register in cross-camera ReID store
+                            if reid_store is not None and state.get("vsig") is not None:
+                                reid_store.register_entry(id_tok, state["vsig"])
+                            cur_s = frame_idx / fps
+
+                            # Fix 4: Group detection — who entered within GROUP_WINDOW_S of this person?
+                            recent_entries[:] = [(i, t) for i, t in recent_entries if cur_s - t <= GROUP_WINDOW_S]
+                            if recent_entries:
+                                # This person is part of a group
+                                group_counter_val = int(recent_entries[0][1] * 1000)  # stable group id
+                                g_id   = f"G_{group_counter_val}"
+                                g_size = len(recent_entries) + 1
+                            else:
+                                g_id, g_size = None, None
+
+                            recent_entries.append((id_tok, cur_s))
+
                             events.append(build_entry_event(
                                 store_code=STORE_ID,
                                 camera_id=camera_id,
-                                id_token=state["id_token"],
+                                id_token=id_tok,
                                 event_timestamp=ts,
                                 is_staff=False,
                                 gender_pred=state["gender"],
                                 age_pred=state["age"],
                                 is_face_hidden=state["face_hidden"],
-                                group_id=None,
-                                group_size=None,
+                                group_id=g_id,
+                                group_size=g_size,
                                 event_type="entry",
                             ))
 
@@ -438,25 +490,59 @@ def analyse_clip(
                     state["zone_enter_frame"] = frame_idx
                     state["zone_enter_ts"]    = ts
 
-        # ── Record exits for re-ID (entry cam, customer tracks that disappeared) ──
-        if camera_type == "entry":
-            lost_ids = set(tracks.keys()) - current_ids
-            for lost_tid in lost_ids:
-                lost_state = tracks[lost_tid]
-                # Only record if they disappeared recently (grace: 10 frames)
-                if (frame_idx - lost_state["last_frame"] == 10
-                        and not lost_state["is_staff"]
-                        and lost_state.get("vsig") is not None):
-                    exited_sigs.append((
-                        lost_state["id_token"],
-                        frame_idx,
-                        lost_state["vsig"],
-                    ))
-                    # Prune old signatures
-                    exited_sigs[:] = [
-                        (v, f, s) for v, f, s in exited_sigs
-                        if frame_idx - f <= REENTRY_FRAMES * 2
-                    ]
+        # ── Handle lost tracks: emit dwell + record for re-ID ────────────────
+        GRACE_FRAMES = int(fps * 1.5)   # 1.5s grace before treating as lost
+        lost_ids = set(tracks.keys()) - current_ids
+        for lost_tid in lost_ids:
+            lost_state = tracks[lost_tid]
+            frames_since_last = frame_idx - lost_state["last_frame"]
+            if frames_since_last < GRACE_FRAMES:
+                continue  # still within grace period, don't process yet
+
+            # Fix 3: Emit zone_exited with dwell if track disappears inside a zone
+            if (lost_state.get("current_zone") and
+                    lost_state.get("zone_enter_frame") is not None and
+                    frames_since_last == GRACE_FRAMES):
+                old_zone = lost_state["current_zone"]
+                dwell_s  = int((lost_state["last_frame"] - lost_state["zone_enter_frame"]) / fps)
+                zone_meta_l = {}
+                for z in zones:
+                    if z.get("zone_id") == old_zone:
+                        zone_meta_l = z
+                        break
+                ev = build_zone_event(
+                    event_type="zone_exited",
+                    track_id=lost_tid,
+                    store_id=STORE_ID,
+                    camera_id=camera_id,
+                    zone_id=old_zone,
+                    zone_name=zone_meta_l.get("label", old_zone),
+                    zone_type=zone_meta_l.get("zone_type", "SHELF"),
+                    is_revenue_zone=zone_meta_l.get("is_revenue_zone", True),
+                    event_time=frame_to_ts(lost_state["last_frame"], fps, clip_start_ts),
+                    hotspot_x=lost_state.get("cx", 0),
+                    hotspot_y=lost_state.get("cy", 0),
+                    gender=lost_state["gender"],
+                    age=lost_state["age"],
+                )
+                ev["dwell_seconds"] = max(1, dwell_s)
+                events.append(ev)
+                lost_state["current_zone"] = None  # mark as processed
+
+            # Record for Re-ID (entry cam only)
+            if (camera_type == "entry" and
+                    frames_since_last == GRACE_FRAMES and
+                    not lost_state["is_staff"] and
+                    lost_state.get("vsig") is not None):
+                exited_sigs.append((
+                    lost_state["id_token"],
+                    frame_idx,
+                    lost_state["vsig"],
+                ))
+                exited_sigs[:] = [
+                    (v, f, s) for v, f, s in exited_sigs
+                    if frame_idx - f <= REENTRY_FRAMES * 2
+                ]
 
         frame_idx += 1
 
@@ -567,6 +653,34 @@ def main():
 
     model = YOLO("yolov8n.pt")
 
+    # Shared cross-camera Re-ID store — processes entry cam first, then floor/billing
+    reid_path = os.path.join(args.data, "reid_store.pkl")
+    reid_store = CrossCameraReID(store_path=reid_path)
+    # Clear old store so this run starts fresh
+    if os.path.exists(reid_path):
+        os.remove(reid_path)
+
+    # Sort cameras: entry camera FIRST so its signatures are available for floor cameras
+    def cam_order(c):
+        t = c.get("type", "floor").lower()
+        return {"entry": 0, "floor": 1, "billing": 2, "backroom": 3}.get(t, 1)
+    cameras = sorted(cameras, key=cam_order)
+    print(f"\nCamera processing order (entry first for Re-ID):")
+    for c in cameras:
+        print(f"  {c.get('type','?'):10s} ← {c.get('file','?')}")
+
+    # Pre-detect all timestamps from OSD so failures can use session median
+    all_video_paths = [
+        os.path.join(args.videos, c.get("file",""))
+        for c in cameras
+        if os.path.exists(os.path.join(args.videos, c.get("file","")))
+    ]
+    from auto_config import detect_session_timestamps
+    print(f"\nDetecting timestamps from video OSD...")
+    session_ts = detect_session_timestamps(all_video_paths)
+    for p, t in session_ts.items():
+        print(f"  {os.path.basename(p)}: {t}")
+
     all_events = []
     for cam in cameras:
         file_key = cam.get("file") or cam.get("source_file", "")
@@ -579,8 +693,8 @@ def main():
             print(f"\n⚠  Skipping {file_key} — file not found at {video}")
             continue
 
-        # Use per-camera timestamp from camera_map if available, else global arg
-        clip_ts = cam.get("clip_start_ts") or args.clip_start_ts
+        # Timestamp from OSD (or session median if OSD unreadable)
+        clip_ts = session_ts.get(video) or args.clip_start_ts
 
         # Zones: prefer camera_map zones (with polygon data), fallback to layout zones
         cam_map_zones = cam.get("zones", [])
@@ -598,6 +712,7 @@ def main():
             zones=zones_to_use,
             model=model,
             clip_start_ts=clip_ts,
+            reid_store=reid_store,
         )
         all_events.extend(events)
 
@@ -605,6 +720,12 @@ def main():
     with open(args.output, "w") as f:
         for ev in all_events:
             f.write(json.dumps(ev) + "\n")
+
+    # Post-process: rewrite zone event visitor_ids using cross-camera Re-ID
+    updated = reid_store.rewrite_events(args.output)
+    reid_store.save()
+    print(f"\n✓ Cross-camera Re-ID: {updated} zone events relinked to entry visitor IDs")
+    print(f"  Re-ID store: {len(reid_store._sigs)} known persons, {len(reid_store._track_map)} track mappings")
 
     # Summary — new schema uses different field names
     from collections import Counter

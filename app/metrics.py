@@ -81,43 +81,35 @@ async def get_store_metrics(store_id: str, db: AsyncSession) -> StoreMetrics:
     )
     entry_dates = {row[0] for row in entry_dates_q.all()}
 
-    converted = 0
-    conv_denominator = 0
-    for date in entry_dates:
-        date_start = date + "T00:00:00Z"
-        date_end   = date + "T23:59:59Z"
-        date_base  = and_(
-            EventRecord.store_id == store_id,
-            EventRecord.is_staff == False,
-            EventRecord.timestamp >= date_start,
-            EventRecord.timestamp <= date_end,
-        )
-        # Entries that day
-        day_entries_q = await db.execute(
-            select(func.count(func.distinct(EventRecord.visitor_id)))
-            .where(and_(date_base, EventRecord.event_type == "ENTRY"))
-        )
-        day_entries = day_entries_q.scalar() or 0
-        conv_denominator += day_entries
+    # ── Conversion = actual POS purchases ÷ camera entries ───────────
+    # Source of truth: pos_transactions.jsonl (matched orders only)
+    # Reaching the billing COUNTER ≠ purchasing — use real POS data.
+    import os as _os, json as _json
+    pos_file = _os.getenv("POS_FILE", "../data/pos_transactions.jsonl")
+    purchased = 0
+    conv_denominator = unique_visitors
 
-        # Billing visits that day
-        day_billing_q = await db.execute(
-            select(func.count(func.distinct(EventRecord.visitor_id)))
-            .where(and_(
-                date_base,
-                EventRecord.event_type.in_(["BILLING_QUEUE_JOIN", "ZONE_ENTER"]),
-                EventRecord.zone_id.ilike("%billing%") | EventRecord.zone_id.ilike("%checkout%") | EventRecord.zone_id.ilike("%counter%"),
-            ))
-        )
-        converted += day_billing_q.scalar() or 0
+    try:
+        with open(pos_file) as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if not _line:
+                    continue
+                try:
+                    txn = _json.loads(_line)
+                    if (txn.get("store_id", "").upper() == store_id.upper()
+                            and txn.get("converted_visitor_ids")):
+                        purchased += 1
+                except Exception:
+                    pass
+    except FileNotFoundError:
+        pass
 
-    # Cross-camera Re-ID required to accurately link entry visitors to billing visitors.
-    # Without it, billing track IDs (e.g. "137") and entry IDs ("ID_60043") don't match.
-    # Conversion rate is only valid when visitor_ids are shared across cameras.
-    if conv_denominator > 0 and converted <= conv_denominator:
-        conversion_rate = round(converted / conv_denominator, 4)
+    # Only show conversion rate when we have POS-matched data
+    if conv_denominator > 0 and purchased > 0:
+        conversion_rate = round(min(purchased / conv_denominator, 1.0), 4)
     else:
-        conversion_rate = 0.0   # unreliable — cross-camera Re-ID not available
+        conversion_rate = 0.0   # No POS match found in clip window
 
     # ── Avg dwell per zone ──────────────────────────────────────────
     dwell_result = await db.execute(

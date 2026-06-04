@@ -117,17 +117,67 @@ def _read_osd_timestamp(video_path: str) -> str | None:
         return None
 
 
-def detect_clip_start_ts(video_path: str, fallback: str = "2026-04-10T14:38:00Z") -> str:
+def detect_clip_start_ts(video_path: str, fallback: str = "2026-04-10T14:38:00Z") -> str | None:
     """
-    Auto-detect clip start timestamp from OSD.
-    Falls back to provided default if OCR fails.
+    Auto-detect clip start timestamp from video OSD.
+    Returns the detected timestamp, or fallback if OSD unreadable.
+    Pass fallback=None to get None back when OSD fails (caller handles it).
     """
     ts = _read_osd_timestamp(video_path)
     if ts:
-        print(f"    Auto-detected timestamp: {ts} (from OSD)")
         return ts
-    print(f"    Could not read OSD timestamp — using fallback: {fallback}")
+    if fallback is None:
+        return None
     return fallback
+
+
+def detect_session_timestamps(video_paths: list[str]) -> dict[str, str]:
+    """
+    Detect timestamps for a list of video files.
+    For files where OSD fails, use the median of successfully detected timestamps
+    so all cameras in the same recording session are consistent.
+
+    Returns {video_path: iso_timestamp}
+    """
+    detected = {}
+    failed   = []
+
+    for path in video_paths:
+        ts = _read_osd_timestamp(path)
+        if ts:
+            detected[path] = ts
+        else:
+            failed.append(path)
+
+    # Use MODE date (most common) as fallback for unreadable cameras.
+    # Median can pick a wrong date if some cameras misread; mode picks majority.
+    if detected and failed:
+        from datetime import datetime
+        from collections import Counter
+
+        # Group by DATE only (ignore time differences between cameras)
+        date_counts = Counter(ts[:10] for ts in detected.values())
+        majority_date = date_counts.most_common(1)[0][0]
+
+        # Use the earliest time seen on that majority date as the fallback
+        same_day = [
+            datetime.fromisoformat(t.replace("Z", "+00:00"))
+            for t in detected.values()
+            if t[:10] == majority_date
+        ]
+        fallback_ts = min(same_day).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for path in failed:
+            detected[path] = fallback_ts
+            print(f"    {os.path.basename(path)}: OSD unreadable → session date {fallback_ts}")
+
+        # Also fix any detected timestamps whose date disagrees with the majority
+        for path, ts in list(detected.items()):
+            if ts[:10] != majority_date:
+                print(f"    {os.path.basename(path)}: OSD date {ts[:10]} disagrees with majority {majority_date} → corrected")
+                detected[path] = fallback_ts
+
+    return detected
 
 
 def find_pos_csv(data_dir: str) -> str | None:

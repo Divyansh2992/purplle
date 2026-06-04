@@ -50,9 +50,9 @@ lsof -ti:8000 | xargs kill -9 2>/dev/null || true
 lsof -ti:8001 | xargs kill -9 2>/dev/null || true
 sleep 1
 
-# ── Step 2: Reset DB for fresh run ───────────────────────────
+# ── Step 2: Always reset DB — events.jsonl is the source of truth ────
 DB="$SCRIPT_DIR/app/store_intelligence.db"
-[ -f "$DB" ] && rm -f "$DB" && echo "→ DB reset (fresh ingestion)"
+rm -f "$DB" && echo "→ DB reset (events.jsonl is source of truth)"
 
 # ── Step 3: Start API ─────────────────────────────────────────
 echo "→ Starting API on http://localhost:8000 ..."

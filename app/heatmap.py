@@ -1,5 +1,9 @@
 """
 Zone heatmap: visit frequency + avg dwell, normalised 0-100.
+
+Counts ZONE_ENTER events per zone.
+visitor_id after cross-camera Re-ID = same person across all cameras.
+Normalised score shows relative zone activity (which areas are busier).
 """
 
 from datetime import datetime, timezone
@@ -21,6 +25,20 @@ async def _event_day_start(store_id: str, db: AsyncSession) -> str:
 async def get_heatmap(store_id: str, db: AsyncSession) -> HeatmapResponse:
     today_start = await _event_day_start(store_id, db)
 
+    # Get confirmed entry visitor_ids (only people captured entering on entry camera)
+    entry_ids_q = await db.execute(
+        select(EventRecord.visitor_id)
+        .where(and_(
+            EventRecord.store_id == store_id,
+            EventRecord.is_staff == False,
+            EventRecord.event_type == "ENTRY",
+            EventRecord.timestamp >= today_start,
+        ))
+    )
+    confirmed_entry_ids = {r[0] for r in entry_ids_q.all()}
+
+    # Count ZONE_ENTER only (not EXIT + DWELL which would triple-count same person)
+    # unique visitor_id per zone = unique people who entered that zone
     rows = await db.execute(
         select(
             EventRecord.zone_id,
@@ -30,7 +48,7 @@ async def get_heatmap(store_id: str, db: AsyncSession) -> HeatmapResponse:
         .where(and_(
             EventRecord.store_id == store_id,
             EventRecord.is_staff == False,
-            EventRecord.event_type.in_(["ZONE_ENTER", "ZONE_EXIT", "ZONE_DWELL"]),
+            EventRecord.event_type == "ZONE_ENTER",   # only entry events, not exit/dwell
             EventRecord.zone_id.isnot(None),
             EventRecord.timestamp >= today_start,
         ))
@@ -43,7 +61,7 @@ async def get_heatmap(store_id: str, db: AsyncSession) -> HeatmapResponse:
 
     max_freq = max((row.freq for row in data), default=1)
 
-    # Count total sessions for confidence flag
+    # Confidence based on confirmed entries
     sessions_q = await db.execute(
         select(func.count(distinct(EventRecord.visitor_id)))
         .where(and_(
@@ -59,7 +77,7 @@ async def get_heatmap(store_id: str, db: AsyncSession) -> HeatmapResponse:
     zones = [
         HeatmapZone(
             zone_id=row.zone_id,
-            visit_frequency=row.freq,
+            visit_frequency=row.freq,       # unique visitor_ids in this zone
             avg_dwell_ms=round(row.avg_dwell or 0, 1),
             normalised_score=round(row.freq / max_freq * 100, 1),
             data_confidence=confidence,

@@ -127,7 +127,8 @@ async def ingest_raw_events(events: list[dict], db: AsyncSession) -> dict:
         event_id   = ev.get("queue_event_id") or str(_uuid.uuid4())
         store_id   = ev.get("store_id") or ev.get("store_code", "")
         camera_id  = ev.get("camera_id", "")
-        visitor_id = ev.get("id_token") or str(ev.get("track_id", ""))
+        # Priority: visitor_id (already set by cross-camera Re-ID) > id_token (entry cam) > track_id (fallback)
+        visitor_id = ev.get("visitor_id") or ev.get("id_token") or str(ev.get("track_id", ""))
         raw_ts     = (ev.get("event_timestamp") or ev.get("event_time") or
                       ev.get("queue_join_ts", ""))
         timestamp  = raw_ts[:19].replace("T", "T") + "Z" if raw_ts else ""

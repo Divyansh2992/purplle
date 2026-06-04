@@ -282,10 +282,15 @@ def classify_all_cameras(
         if f.lower().endswith((".mp4", ".avi", ".mov", ".mkv"))
     ])
 
-    # If Gemini is unavailable, use filename fallback for all cameras immediately
+    # If Gemini unavailable, try Groq vision (filename-independent)
     if not gemini_available:
-        print(f"\n[2/2] Using filename-based classification for {len(video_files)} cameras...")
-        return _fallback_camera_map(video_dir)
+        groq_client = _get_groq_client()
+        if groq_client:
+            print(f"\n[2/2] Gemini unavailable — using Groq vision for {len(video_files)} cameras...")
+            return _classify_with_groq(video_dir, video_files, groq_client)
+        else:
+            print(f"\n[2/2] No VLM available — using visual frame heuristics...")
+            return _classify_by_visual_heuristics(video_dir, video_files)
 
     print(f"\n[2/2] Classifying {len(video_files)} cameras...")
 
@@ -301,26 +306,30 @@ def classify_all_cameras(
             result = classify_camera(video_path, store_map_path, client, map_context)
         except Exception as e:
             err = str(e)
-            if "429" in err or "RESOURCE_EXHAUSTED" in err or "quota" in err.lower():
-                print(f"    ⚠ Gemini quota exhausted — falling back to filename inference")
-                # Use filename-based fallback for this specific file
-                fallback = _fallback_camera_map_single(filename)
+            # Try Groq vision as fallback (filename-independent)
+            groq_client = _get_groq_client()
+            groq_result = _classify_by_frame_groq(video_path, groq_client) if groq_client else None
+
+            if groq_result:
+                cam_type = groq_result["cam_type"]
+                print(f"    ℹ Gemini failed — Groq classified as {cam_type}")
                 result = {
-                    "camera_type": fallback["type"].upper(),
-                    "confidence": fallback["confidence"],
-                    "reasoning": fallback["reasoning"],
+                    "camera_type": cam_type,
+                    "confidence": groq_result["confidence"],
+                    "reasoning": "Groq Llama 4 Scout visual classification (Gemini unavailable)",
                     "visible_zones": [],
-                    "suggested_camera_id": fallback["camera_id"],
+                    "suggested_camera_id": f"CAM_{cam_type}_01",
                 }
             else:
-                print(f"    ⚠ Classification failed: {e[:80]} — using filename inference")
-                fallback = _fallback_camera_map_single(filename)
+                # Last resort: visual heuristics
+                cam_type, conf, reasoning = _visual_heuristic_single(video_path)
+                print(f"    ℹ No VLM available — visual heuristic: {cam_type}")
                 result = {
-                    "camera_type": fallback["type"].upper(),
-                    "confidence": fallback["confidence"],
-                    "reasoning": fallback["reasoning"],
+                    "camera_type": cam_type,
+                    "confidence": conf,
+                    "reasoning": reasoning,
                     "visible_zones": [],
-                    "suggested_camera_id": fallback["camera_id"],
+                    "suggested_camera_id": f"CAM_{cam_type}_01",
                 }
 
         cam_type   = result["camera_type"]
@@ -358,8 +367,257 @@ def classify_all_cameras(
     return cameras
 
 
+def _classify_by_frame_groq(video_path: str, groq_client) -> dict:
+    """
+    Use Groq Llama 4 Scout vision to classify a camera from its actual frames.
+    This is filename-independent — works no matter what the file is named.
+    """
+    import base64
+
+    PROMPT = """You are classifying a retail store CCTV camera by looking at its footage.
+
+Look at this frame and determine which type of camera this is:
+
+ENTRY: Shows the store entrance/exit door. You see: glass door, entrance mat,
+  doorway, people walking in or out, door handles, exterior/interior threshold.
+
+BILLING: Shows the cash counter / checkout area. You see: POS terminal, laptop,
+  barcode scanner, staff processing payments, products on counter.
+
+BACKROOM: Shows a storage/staff area. You see: cardboard boxes, stock shelves,
+  inventory, no customers, staff-only area.
+
+FLOOR: Shows the main store floor with product displays. You see: branded shelves,
+  cosmetic/beauty products, customers browsing, display units.
+
+Respond with EXACTLY one word: ENTRY, BILLING, BACKROOM, or FLOOR."""
+
+    try:
+        import cv2
+        cap = cv2.VideoCapture(video_path)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        frames_b64 = []
+        for frac in [0.2, 0.5, 0.8]:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * frac))
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            h, w = frame.shape[:2]
+            # Resize to max 640px for API efficiency
+            if max(h, w) > 640:
+                scale = 640 / max(h, w)
+                frame = cv2.resize(frame, (int(w*scale), int(h*scale)))
+            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            frames_b64.append(base64.b64encode(buf.tobytes()).decode())
+        cap.release()
+
+        if not frames_b64:
+            return None
+
+        # Vote across 3 frames
+        votes = []
+        for b64 in frames_b64:
+            try:
+                resp = groq_client.chat.completions.create(
+                    model="meta-llama/llama-4-scout-17b-16e-instruct",
+                    messages=[{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "text", "text": PROMPT},
+                    ]}],
+                    max_tokens=15,
+                )
+                ans = resp.choices[0].message.content.strip().upper()
+                for t in ["ENTRY", "BILLING", "BACKROOM", "FLOOR"]:
+                    if t in ans:
+                        votes.append(t)
+                        break
+            except Exception:
+                continue
+
+        if votes:
+            from collections import Counter
+            cam_type = Counter(votes).most_common(1)[0][0]
+            return {"cam_type": cam_type, "confidence": len(set(votes))/len(votes) if votes else 0.5}
+    except Exception as e:
+        pass
+    return None
+
+
+def _get_groq_client():
+    """Get Groq client if API key available."""
+    try:
+        from groq import Groq
+        key = os.getenv("GROQ_API_KEY")
+        return Groq(api_key=key) if key else None
+    except Exception:
+        return None
+
+
+def _classify_with_groq(video_dir: str, video_files: list, groq_client) -> list[dict]:
+    """
+    Classify all cameras using Groq Llama 4 Scout vision.
+    Completely filename-independent — looks at actual frame content.
+    """
+    cameras = []
+    type_counts = {"ENTRY": 0, "FLOOR": 0, "BILLING": 0, "BACKROOM": 0}
+
+    for filename in video_files:
+        video_path = os.path.join(video_dir, filename)
+        print(f"  Classifying {filename} via Groq vision...", end=" ", flush=True)
+
+        result = _classify_by_frame_groq(video_path, groq_client)
+
+        if result:
+            cam_type = result["cam_type"]
+            confidence = result["confidence"]
+            reasoning = f"Groq Llama 4 Scout visual classification — filename irrelevant"
+        else:
+            # Pure visual heuristics as last resort
+            cam_type, confidence, reasoning = _visual_heuristic_single(video_path)
+
+        type_counts[cam_type] = type_counts.get(cam_type, 0) + 1
+        n = type_counts[cam_type]
+        id_map = {"ENTRY": f"CAM_ENTRY_{n:02d}", "FLOOR": f"CAM_FLOOR_{n:02d}",
+                  "BILLING": f"CAM_BILLING_{n:02d}", "BACKROOM": f"CAM_BACKROOM_{n:02d}"}
+
+        print(f"→ {cam_type} ({confidence:.0%})")
+        cameras.append({
+            "file": filename, "camera_id": id_map[cam_type],
+            "type": cam_type.lower(), "is_backroom": cam_type == "BACKROOM",
+            "zones": [], "confidence": confidence, "reasoning": reasoning,
+        })
+
+    return cameras
+
+
+def _visual_heuristic_single(video_path: str) -> tuple:
+    """
+    Classify camera type from frame content — no VLM, no API.
+
+    Key signals for a retail beauty store:
+    FLOOR   : high color saturation + high hue variance (colorful product shelves)
+    BACKROOM: low saturation, low brightness, uniform grey/brown (stock boxes)
+    ENTRY   : bimodal brightness (dark outside + bright inside floor) + glass/reflective
+    BILLING : medium saturation, horizontal counter line, close-up scene
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        cap = cv2.VideoCapture(video_path)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        W, H = 320, 180
+
+        # Accumulate stats across 4 frames
+        sat_vals, val_vals, hue_stds = [], [], []
+        dark_top_count = 0
+        glass_refl_count = 0
+        n_frames = 0
+
+        for frac in [0.2, 0.4, 0.6, 0.8]:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * frac))
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            n_frames += 1
+            fs = cv2.resize(frame, (W, H))
+            hsv = cv2.cvtColor(fs, cv2.COLOR_BGR2HSV).astype(float)
+
+            # Mean saturation & value across whole frame
+            sat_vals.append(np.mean(hsv[:,:,1]))
+            val_vals.append(np.mean(hsv[:,:,2]))
+            hue_stds.append(np.std(hsv[:,:,0]))
+
+            # ENTRY signal: bottom portion (outside) much darker than upper portion
+            # CAM 3 is top-down at entrance; outside = dark marble at bottom
+            top_v = np.mean(hsv[:H//3, :, 2])
+            bot_v = np.mean(hsv[2*H//3:, :, 2])
+            if bot_v < 80 and top_v > bot_v + 40:
+                dark_top_count += 1  # entry cam: inside bright, outside dark at bottom
+
+            # Glass/reflective: high value variance in the frame center
+            center_v = hsv[H//4:3*H//4, W//4:3*W//4, 2]
+            if np.std(center_v) > 60:
+                glass_refl_count += 1
+
+        cap.release()
+        if n_frames == 0:
+            return "FLOOR", 0.4, "No frames readable"
+
+        mean_sat = float(np.mean(sat_vals))
+        mean_val = float(np.mean(val_vals))
+        mean_hue_std = float(np.mean(hue_stds))
+
+        # ── Collect horizontal edge density ───────────────────────────
+        h_edges = []
+        cap2 = cv2.VideoCapture(video_path)
+        for frac in [0.3, 0.5, 0.7]:
+            cap2.set(cv2.CAP_PROP_POS_FRAMES, int(total * frac))
+            ret2, frm2 = cap2.read()
+            if not ret2:
+                continue
+            gray2 = cv2.cvtColor(cv2.resize(frm2,(320,180)), cv2.COLOR_BGR2GRAY)
+            sobel = cv2.Sobel(gray2, cv2.CV_64F, 0, 1, ksize=3)
+            h_edges.append(float(np.mean(np.abs(sobel))))
+        cap2.release()
+        mean_hedge = float(np.mean(h_edges)) if h_edges else 70.0
+
+        # ── Decision rules (derived from frame analysis) ──────────────
+        #
+        # BACKROOM : low saturation (cardboard boxes, grey walls)
+        #            sat < 50
+        #
+        # ENTRY    : low horizontal edges (glass entrance, open floor)
+        #            sat >= 50 AND horiz_edge < 55
+        #
+        # FLOOR    : high horizontal edges (product shelves) + good saturation
+        #            horiz_edge >= 85
+        #
+        # BILLING  : medium horizontal edges (counter) + moderate sat
+        #            55 <= horiz_edge < 85
+
+        if mean_sat < 50:
+            return "BACKROOM", 0.78, f"Visual: low saturation={mean_sat:.0f} → storage/backroom"
+
+        if mean_hedge < 55:
+            return "ENTRY", 0.75, f"Visual: low horiz_edges={mean_hedge:.0f} → entrance/door"
+
+        if mean_hedge >= 85:
+            return "FLOOR", 0.80, f"Visual: high horiz_edges={mean_hedge:.0f} → product shelves"
+
+        # 55 ≤ mean_hedge < 85
+        return "BILLING", 0.70, f"Visual: medium horiz_edges={mean_hedge:.0f} → counter/billing"
+
+    except Exception as e:
+        return "FLOOR", 0.40, f"Visual analysis failed: {e}"
+
+
+def _classify_by_visual_heuristics(video_dir: str, video_files: list) -> list[dict]:
+    """Classify all cameras using pure visual frame analysis — no API needed."""
+    cameras = []
+    type_counts = {}
+
+    for filename in video_files:
+        video_path = os.path.join(video_dir, filename)
+        print(f"  Analyzing {filename}...", end=" ", flush=True)
+        cam_type, confidence, reasoning = _visual_heuristic_single(video_path)
+
+        type_counts[cam_type] = type_counts.get(cam_type, 0) + 1
+        n = type_counts[cam_type]
+        id_map = {"ENTRY": f"CAM_ENTRY_{n:02d}", "FLOOR": f"CAM_FLOOR_{n:02d}",
+                  "BILLING": f"CAM_BILLING_{n:02d}", "BACKROOM": f"CAM_BACKROOM_{n:02d}"}
+
+        print(f"→ {cam_type} ({confidence:.0%})")
+        cameras.append({
+            "file": filename, "camera_id": id_map[cam_type],
+            "type": cam_type.lower(), "is_backroom": cam_type == "BACKROOM",
+            "zones": [], "confidence": confidence, "reasoning": reasoning,
+        })
+    return cameras
+
+
 def _fallback_camera_map_single(filename: str) -> dict:
-    """Infer camera type from a single filename."""
+    """Infer camera type from a single filename — last resort only."""
     stem  = os.path.splitext(filename)[0].lower().replace("-","_").replace(" ","_")
     words = set(stem.split("_"))
     ENTRY_KW   = {"entry","entrance","door","gate"}
@@ -376,7 +634,8 @@ def _fallback_camera_map_single(filename: str) -> dict:
     return {
         "file": filename, "camera_id": f"CAM_{cam_type}_01",
         "type": cam_type.lower(), "is_backroom": cam_type == "BACKROOM",
-        "zones": [], "confidence": 0.7, "reasoning": f"Inferred from filename: '{stem}'",
+        "zones": [], "confidence": 0.5,
+        "reasoning": f"Filename keyword fallback: '{stem}' (unreliable — rename file for better results)",
     }
 
 

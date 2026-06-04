@@ -81,9 +81,12 @@ async def get_metrics_by_date(store_id: str, db: AsyncSession) -> list[dict]:
         )
         abandons = abandon_q.scalar() or 0
 
-        # Top zones by visit count
+        # Top zones by UNIQUE visitor count (deduplicated via cross-camera Re-ID)
         top_zones_q = await db.execute(
-            select(EventRecord.zone_id, func.count(EventRecord.id).label("cnt"))
+            select(
+                EventRecord.zone_id,
+                func.count(distinct(EventRecord.visitor_id)).label("cnt")
+            )
             .where(and_(base, EventRecord.event_type == "ZONE_ENTER",
                         EventRecord.zone_id.isnot(None)))
             .group_by(EventRecord.zone_id)
@@ -124,11 +127,35 @@ async def get_metrics_by_date(store_id: str, db: AsyncSession) -> list[dict]:
         )
         event_summary = {r[0]: r[1] for r in events_q.all()}
 
-        # Conversion rate (only if both entries and billing on same day)
-        if unique_visitors > 0 and billing_visitors <= unique_visitors:
-            conv = round(billing_visitors / unique_visitors, 4)
+        # Conversion rate = POS-matched purchases / entries (same as metrics.py)
+        # Reaching the billing counter ≠ purchasing — use POS file for truth
+        import os as _os, json as _json
+        pos_file = _os.getenv("POS_FILE", "../data/pos_transactions.jsonl")
+        purchased_this_date = 0
+        try:
+            with open(pos_file) as _pf:
+                for _pl in _pf:
+                    _pl = _pl.strip()
+                    if not _pl:
+                        continue
+                    try:
+                        txn = _json.loads(_pl)
+                        txn_date = txn.get("timestamp", "")[:10]
+                        if (txn.get("store_id","").upper() == store_id.upper()
+                                and txn_date == date
+                                and txn.get("converted_visitor_ids")):
+                            purchased_this_date += 1
+                    except Exception:
+                        pass
+        except FileNotFoundError:
+            pass
+
+        if unique_visitors > 0 and purchased_this_date > 0:
+            conv = round(min(purchased_this_date / unique_visitors, 1.0), 4)
+        elif unique_visitors > 0 and billing_visitors > 0:
+            conv = None   # have billing data but no POS match — not computable
         else:
-            conv = None   # cross-camera mismatch — not computable
+            conv = None
 
         results.append({
             "date":              date,

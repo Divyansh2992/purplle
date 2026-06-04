@@ -90,9 +90,23 @@ def get_pos_summary(store_id: str) -> dict:
         if t.get("customer_number") and t.get("customer_number") not in ("1000000000", "", "nan")
     })
 
+    # Derive date range from actual CSV data
+    dates = sorted({
+        r.get("order_date", "") for r in store_rows
+        if r.get("order_date", "").strip()
+    })
+    date_label = dates[0] if len(dates) == 1 else (f"{dates[0]} – {dates[-1]}" if dates else "")
+
+    # Derive store name from CSV (store_name column if present, else store_id)
+    store_name_from_csv = next(
+        (r.get("store_name", "").strip() for r in store_rows if r.get("store_name", "").strip()),
+        store_id
+    )
+
     return {
         "store_id": store_id,
-        "date": "2026-04-10",
+        "store_name": store_name_from_csv,
+        "date": date_label,
         "total_orders": total_orders,
         "total_revenue_inr": round(total_revenue, 2),
         "avg_basket_inr": avg_basket,

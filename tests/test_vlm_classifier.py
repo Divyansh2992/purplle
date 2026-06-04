@@ -175,17 +175,20 @@ def test_zone_not_in_known_list_returns_none():
 # ── StaffClassifierCache ─────────────────────────────────────────────────────
 
 def test_cache_vlm_unavailable_without_api_key(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    # Force reimport so env var is re-read
-    import importlib
-    import vlm_classifier
+    # Remove both Groq and Gemini keys so VLM is truly unavailable
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    import importlib, vlm_classifier
     importlib.reload(vlm_classifier)
     cache = vlm_classifier.StaffClassifierCache()
     assert cache.vlm_available is False
 
 
 def test_cache_falls_back_when_no_vlm(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     import importlib, vlm_classifier
     importlib.reload(vlm_classifier)
     cache = vlm_classifier.StaffClassifierCache()

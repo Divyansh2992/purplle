@@ -20,9 +20,22 @@ Two event families:
                    queue_exit_ts, wait_seconds, queue_position_at_join, abandoned
 """
 
+import hashlib
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+
+
+def _det_event_id(*parts) -> str:
+    """
+    Deterministic event_id — same inputs always produce the same UUID.
+    This makes ingest idempotent across pipeline re-runs:
+    same detection → same event_id → INSERT OR IGNORE deduplicates it.
+    """
+    key = "|".join(str(p) for p in parts)
+    h   = hashlib.sha256(key.encode()).hexdigest()
+    # Format as UUID v4 so it passes UUID validation
+    return f"{h[:8]}-{h[8:12]}-4{h[13:16]}-{h[16:20]}-{h[20:32]}"
 
 
 def _parse_ts(ts_str: str) -> datetime:
@@ -46,14 +59,16 @@ def build_entry_event(
     id_token: str,
     event_timestamp: str,
     is_staff: bool,
-    gender_pred: str = "Unknown",   # "M" | "F" | "Unknown"
+    gender_pred: str = "Unknown",
     age_pred: Optional[int] = None,
     is_face_hidden: bool = False,
     group_id: Optional[str] = None,
     group_size: Optional[int] = None,
-    event_type: str = "entry",      # "entry" | "exit"
+    event_type: str = "entry",
 ) -> dict:
     ev = {
+        # Deterministic ID: same person + camera + timestamp = same event_id every run
+        "event_id":         _det_event_id(store_code, camera_id, id_token, event_timestamp, event_type),
         "event_type":       event_type,
         "id_token":         id_token,
         "store_code":       store_code,
@@ -73,13 +88,13 @@ def build_entry_event(
 # ── Zone entered / exited ─────────────────────────────────────────────────────
 
 def build_zone_event(
-    event_type: str,        # "zone_entered" | "zone_exited"
+    event_type: str,
     track_id: int,
     store_id: str,
     camera_id: str,
     zone_id: str,
     zone_name: str,
-    zone_type: str,         # "SHELF" | "DISPLAY" | "BILLING" | "FOH"
+    zone_type: str,
     is_revenue_zone: bool,
     event_time: str,
     hotspot_x: float,
@@ -88,6 +103,8 @@ def build_zone_event(
     age: Optional[int] = None,
 ) -> dict:
     return {
+        # Deterministic: same track entering same zone at same time = same event
+        "event_id":         _det_event_id(store_id, camera_id, track_id, zone_id, event_type, event_time),
         "event_type":       event_type,
         "track_id":         track_id,
         "store_id":         store_id,
@@ -108,7 +125,7 @@ def build_zone_event(
 # ── Queue events ──────────────────────────────────────────────────────────────
 
 def build_queue_event(
-    event_type: str,        # "queue_completed" | "queue_abandoned"
+    event_type: str,
     track_id: int,
     store_id: str,
     camera_id: str,
@@ -126,7 +143,8 @@ def build_queue_event(
 ) -> dict:
     abandoned = event_type == "queue_abandoned"
     return {
-        "queue_event_id":          str(uuid.uuid4()),
+        # Deterministic: same track joining same queue at same time = same event
+        "queue_event_id":          _det_event_id(store_id, camera_id, track_id, zone_id, queue_join_ts),
         "event_type":              event_type,
         "track_id":                track_id,
         "store_id":                store_id,

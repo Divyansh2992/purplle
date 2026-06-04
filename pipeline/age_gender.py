@@ -14,15 +14,18 @@ import numpy as np
 
 
 GROQ_MODEL    = "meta-llama/llama-4-scout-17b-16e-instruct"
-RECHECK_FRAMES = 300   # re-predict every ~10s at 30fps
+RECHECK_FRAMES = 90    # re-predict every ~3s at 30fps — improves accuracy as more body visible
 
 
-AGE_GENDER_PROMPT = """You are analyzing a person in a CCTV frame from a retail store.
+AGE_GENDER_PROMPT = """You are analyzing a person in a CCTV frame from a retail beauty store.
 
-Look at the person in this image and predict:
-1. Gender: Male (M) or Female (F). If unclear or face is hidden, say Unknown.
-2. Age: Estimate age as a single integer (e.g. 28). If face is hidden, say -1.
-3. Is face hidden: true if the person is facing away, wearing a mask, or face is not visible. Otherwise false.
+Look at the FULL person in this image and predict:
+1. Gender: Male (M) or Female (F).
+   - Even if face is not clearly visible, use body shape, clothing style, hair length, and accessories to infer gender.
+   - Women in Indian retail stores often wear sarees, salwar suits, or carry handbags.
+   - Only say Unknown if genuinely impossible to determine.
+2. Age: Estimate as a single integer (e.g. 28). Use body proportions and visible features.
+3. Is face hidden: true ONLY if completely obscured (mask, turned fully away). False if partially visible.
 
 Respond with EXACTLY this JSON format (no explanation):
 {"gender": "F", "age": 28, "face_hidden": false}"""

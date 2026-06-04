@@ -156,7 +156,7 @@ body {
 <!-- Header -->
 <div class="header">
   <div>
-    <h1>⚡ Store Intelligence — Brigade Road, Bangalore</h1>
+    <h1>⚡ Store Intelligence — <span id="store-name">__STORE_ID__</span></h1>
     <div class="sub" id="sub-line">Connecting…</div>
   </div>
   <div class="header-right">
@@ -247,14 +247,14 @@ body {
 
 <div class="grid-4" style="margin-bottom:14px">
   <div class="kpi-card" id="conv-card">
-    <div class="kpi-label">Shoppers Who Bought</div>
+    <div class="kpi-label">Confirmed Purchases (POS)</div>
     <div class="kpi-value" id="kpi-conv">—</div>
-    <div class="kpi-sub">Of those who entered, reached counter</div>
+    <div class="kpi-sub">Orders matched to camera visitors via time-window</div>
   </div>
   <div class="kpi-card" id="abandon-card">
     <div class="kpi-label">Left Without Buying</div>
     <div class="kpi-value" id="kpi-abandon">—</div>
-    <div class="kpi-sub">Queued at counter then walked away</div>
+    <div class="kpi-sub">Joined billing queue but left before paying</div>
   </div>
   <div class="kpi-card c-purple">
     <div class="kpi-label">Waiting at Counter</div>
@@ -282,11 +282,11 @@ body {
 
 <div class="grid-2" style="margin-bottom:14px">
   <div class="card">
-    <div class="card-title">📍 Which Areas Get the Most Footfall</div>
+    <div class="card-title">📍 Zone Activity — Unique Visitors per Zone (cross-camera linked)</div>
     <div id="heatmap-body"></div>
   </div>
   <div class="card">
-    <div class="card-title">⏳ How Long Shoppers Spend in Each Area</div>
+    <div class="card-title">⏳ Avg Time per Zone Visit (seconds spent per detection)</div>
     <div id="dwell-body"></div>
   </div>
 </div>
@@ -450,7 +450,7 @@ function renderHeatmap(zones) {
     return '<div class="heat-row">' +
       '<div class="heat-name">' + friendlyZone(z.zone_id) + '</div>' +
       '<div class="heat-bar"><div class="bar-track"><div class="bar-fill" style="width:' + score + '%;background:' + color + '"></div></div></div>' +
-      '<div class="heat-stat" style="color:#60a5fa">' + z.visit_frequency + ' shoppers</div>' +
+      '<div class="heat-stat" style="color:#60a5fa">' + z.visit_frequency + ' detections</div>' +
     '</div>';
   }).join('');
 }
@@ -465,7 +465,7 @@ function renderDwell(zones) {
       '<div class="row-name">' + friendlyZone(z.zone_id) + '</div>' +
       '<div class="row-right">' +
         '<span style="color:' + c + ';font-weight:700">' + s + 's avg</span>' +
-        '<span style="color:#475569;font-size:0.72rem">' + z.visit_count + ' shoppers</span>' +
+        '<span style="color:#475569;font-size:0.72rem">' + z.visit_count + ' detections</span>' +
       '</div>' +
     '</div>';
   }).join('');
@@ -504,7 +504,7 @@ function renderDailySection(dates) {
     const zonesHtml = (d.top_zones || []).slice(0,3).map(z =>
       '<div class="date-zone-row">' +
         '<span>' + friendlyZone(z.zone_id) + '</span>' +
-        '<span style="color:#60a5fa;font-weight:600">' + z.visits + ' shoppers</span>' +
+        '<span style="color:#60a5fa;font-weight:600">' + z.visits + ' detections</span>' +
       '</div>'
     ).join('');
 
@@ -594,10 +594,14 @@ async function refresh() {
     document.getElementById('dwell-body').innerHTML     = renderDwell(metrics.avg_dwell_per_zone);
     document.getElementById('anomalies-body').innerHTML = renderAnomalies(anomalies.active_anomalies);
 
+    // Update store name and date from actual POS data (not hardcoded)
+    const storeName = pos.store_name || pos.store_id || STORE;
+    const dateLabel = pos.date || metrics.as_of || '';
+    document.getElementById('store-name').textContent = storeName;
     document.getElementById('sub-line').textContent =
-      STORE + ' · Backend synced · ' + new Date().toLocaleTimeString();
+      storeName + (dateLabel ? '  ·  ' + dateLabel : '') + '  ·  Refreshed ' + new Date().toLocaleTimeString();
     document.getElementById('footer').textContent =
-      'All data synced from backend · Auto-refreshes every 3s · ' + new Date().toLocaleTimeString();
+      'All data computed from CSV + recordings  ·  Auto-refreshes every 3s  ·  ' + new Date().toLocaleTimeString();
 
   } catch(e) {
     document.getElementById('sub-line').textContent = '⚠ API unreachable — retrying…';
