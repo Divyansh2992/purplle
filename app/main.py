@@ -10,7 +10,9 @@ Endpoints:
   GET  /health
 """
 
+import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -18,14 +20,14 @@ from contextlib import asynccontextmanager
 # Load .env from project root
 try:
     from dotenv import load_dotenv
-    import os as _os
-    load_dotenv(_os.path.join(_os.path.dirname(__file__), '..', '.env'), override=False)
+    load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'), override=False)
 except ImportError:
     pass
 
-from fastapi import FastAPI, Depends, Request, Response
+from fastapi import FastAPI, Depends, Request, Response, Path
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select, distinct
 from sqlalchemy.exc import SQLAlchemyError
 
 from database import get_db, init_db
@@ -46,18 +48,54 @@ logging.basicConfig(
 logger = logging.getLogger("store-api")
 
 
+def _detect_store_id() -> str:
+    """Read store_id from store_layout.json — the single source of truth."""
+    for candidate in [
+        os.path.join(os.path.dirname(__file__), '..', 'data', 'store_layout.json'),
+        os.path.join(os.path.dirname(__file__), 'data', 'store_layout.json'),
+    ]:
+        if os.path.exists(candidate):
+            try:
+                layout = json.load(open(candidate))
+                stores = layout.get("stores", [])
+                if stores:
+                    return stores[0]["store_id"]
+            except Exception:
+                pass
+    return "ST1008"   # absolute last resort
+
+
+# Detect at module load so Swagger shows the real value immediately
+DEFAULT_STORE_ID = _detect_store_id()
+STORE_ID_DESC   = f"Store identifier (detected from store_layout.json: **{DEFAULT_STORE_ID}**)"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    logger.info("Database initialised")
+    logger.info("Database initialised  default_store=%s", DEFAULT_STORE_ID)
     yield
 
 
 app = FastAPI(
     title="Store Intelligence API",
-    description="Real-time retail analytics from CCTV footage",
+    description=f"""
+Real-time retail analytics from CCTV footage.
+
+## Quick Start
+
+All endpoints are pre-configured with your detected store **`{DEFAULT_STORE_ID}`**.
+Just click **Try it out** on any endpoint — the store_id is already filled in.
+
+To use a different store, change the `store_id` parameter in each request.
+
+## Available Store
+- **`{DEFAULT_STORE_ID}`** — detected from `data/store_layout.json`
+""",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url="/docs",
+    redoc_url="/redoc",
 )
 
 app.add_middleware(
@@ -133,37 +171,97 @@ async def ingest_raw(payload: dict, db=Depends(get_db)):
     return await ingest_raw_events(payload.get("events", []), db)
 
 
-@app.get("/stores/{store_id}/metrics", response_model=StoreMetrics)
-async def metrics(store_id: str, db=Depends(get_db)):
+def store_path(description: str = ""):
+    """Path parameter with auto-detected store_id as example in Swagger."""
+    return Path(
+        ...,   # required — FastAPI path params cannot have defaults
+        examples={
+            "detected": {
+                "summary": f"Auto-detected from store_layout.json",
+                "value": DEFAULT_STORE_ID,
+            }
+        },
+        description=f"{description} — detected value: `{DEFAULT_STORE_ID}`",
+    )
+
+
+@app.get("/stores/{store_id}/metrics", response_model=StoreMetrics,
+         summary="Store Metrics", tags=["Analytics"])
+async def metrics(
+    store_id: str = store_path("Unique store identifier"),
+    db=Depends(get_db)
+):
+    """Unique visitors, conversion rate, dwell times, queue depth, abandonment rate."""
     return await get_store_metrics(store_id, db)
 
 
-@app.get("/stores/{store_id}/funnel", response_model=FunnelResponse)
-async def funnel(store_id: str, db=Depends(get_db)):
+@app.get("/stores/{store_id}/funnel", response_model=FunnelResponse,
+         summary="Conversion Funnel", tags=["Analytics"])
+async def funnel(
+    store_id: str = store_path("Store identifier"),
+    db=Depends(get_db)
+):
+    """Entry → Zone Visit → Billing Queue → Purchase with drop-off % at each stage."""
     return await get_funnel(store_id, db)
 
 
-@app.get("/stores/{store_id}/heatmap", response_model=HeatmapResponse)
-async def heatmap(store_id: str, db=Depends(get_db)):
+@app.get("/stores/{store_id}/heatmap", response_model=HeatmapResponse,
+         summary="Zone Heatmap", tags=["Analytics"])
+async def heatmap(
+    store_id: str = store_path("Store identifier"),
+    db=Depends(get_db)
+):
+    """Zone visit frequency + avg dwell time, normalised 0–100."""
     return await get_heatmap(store_id, db)
 
 
-@app.get("/stores/{store_id}/anomalies", response_model=AnomalyResponse)
-async def anomalies(store_id: str, db=Depends(get_db)):
+@app.get("/stores/{store_id}/anomalies", response_model=AnomalyResponse,
+         summary="Active Anomalies", tags=["Analytics"])
+async def anomalies(
+    store_id: str = store_path("Store identifier"),
+    db=Depends(get_db)
+):
+    """Detect: BILLING_QUEUE_SPIKE, CONVERSION_DROP, DEAD_ZONE, STALE_FEED."""
     return await get_anomalies(store_id, db)
 
 
-@app.get("/stores/{store_id}/daily", response_model=None)
-async def daily(store_id: str, db=Depends(get_db)):
-    """Per-date breakdown — one entry per recording date."""
+@app.get("/stores/{store_id}/daily", response_model=None,
+         summary="Daily Breakdown", tags=["Analytics"])
+async def daily(
+    store_id: str = store_path("Store identifier"),
+    db=Depends(get_db)
+):
+    """Per-date breakdown — one metrics object per recording date."""
     return {"store_id": store_id, "dates": await get_metrics_by_date(store_id, db)}
 
 
-@app.get("/stores/{store_id}/pos", response_model=None)
-async def pos(store_id: str):
+@app.get("/stores/{store_id}/pos", response_model=None,
+         summary="POS Summary", tags=["Analytics"])
+async def pos(store_id: str = store_path("Store identifier")):
+    """Sales data from POS CSV — orders, revenue, top brands, staff performance."""
     return get_pos_summary(store_id)
 
 
-@app.get("/health", response_model=HealthResponse)
+@app.get("/stores", response_model=None, summary="List Available Stores", tags=["Discovery"])
+async def list_stores(db=Depends(get_db)):
+    """
+    Returns all store IDs that have data in the system.
+    Use these IDs in the `store_id` path parameter of other endpoints.
+    The default store is automatically detected from store_layout.json.
+    """
+    from database import EventRecord
+    result = await db.execute(select(distinct(EventRecord.store_id)))
+    store_ids = sorted([r[0] for r in result.all() if r[0]])
+
+    return {
+        "default_store_id": DEFAULT_STORE_ID,
+        "detected_from": "data/store_layout.json",
+        "stores_with_data": store_ids,
+        "note": "Use any store_id from stores_with_data in the Analytics endpoints",
+    }
+
+
+@app.get("/health", response_model=HealthResponse, summary="Health Check", tags=["System"])
 async def health(db=Depends(get_db)):
+    """Service status + per-store last event timestamp + STALE_FEED warning."""
     return await get_health(db)
