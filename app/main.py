@@ -157,16 +157,77 @@ async def generic_error_handler(request: Request, exc: Exception):
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 
-@app.post("/events/ingest", response_model=IngestResponse)
+_EXAMPLE_EVENT = {
+    "event_id":   "af3b4ff1-b681-453c-bbfd-b21995a88dd2",
+    "store_id":   DEFAULT_STORE_ID,
+    "camera_id":  "CAM_ENTRY_01",
+    "visitor_id": "ID_60004",
+    "event_type": "ENTRY",
+    "timestamp":  "2026-04-10T14:40:02Z",
+    "zone_id":    None,
+    "dwell_ms":   0,
+    "is_staff":   False,
+    "confidence": 0.92,
+    "metadata":   {"queue_depth": None, "sku_zone": None, "session_seq": 1},
+}
+
+_INGEST_EXAMPLE = {
+    "summary": "Single entry event",
+    "description": "A customer walking through the entrance door",
+    "value": {"events": [_EXAMPLE_EVENT]},
+}
+
+
+@app.post(
+    "/events/ingest",
+    response_model=IngestResponse,
+    summary="Ingest Events (old schema)",
+    tags=["Ingest"],
+    openapi_extra={"requestBody": {"content": {"application/json": {"examples": {"entry_event": _INGEST_EXAMPLE}}}}},
+)
 async def ingest(payload: IngestRequest, db=Depends(get_db)):
+    """
+    Accepts batches of up to 500 events. Idempotent by event_id.
+    Partial success on malformed events — others still ingested.
+    """
     return await ingest_events(payload.events, db)
 
 
-@app.post("/events/ingest/raw")
+_RAW_EXAMPLE = {
+    "summary": "Entry event (new pipeline schema)",
+    "description": "Event as emitted by analyse_cameras.py",
+    "value": {
+        "events": [{
+            "event_id":        "af3b4ff1-b681-453c-bbfd-b21995a88dd2",
+            "event_type":      "entry",
+            "id_token":        "ID_60004",
+            "visitor_id":      "ID_60004",
+            "store_code":      DEFAULT_STORE_ID,
+            "store_id":        DEFAULT_STORE_ID,
+            "camera_id":       "CAM_ENTRY_01",
+            "event_timestamp": "2026-04-10T14:40:02Z",
+            "is_staff":        False,
+            "gender_pred":     "F",
+            "age_pred":        28,
+            "is_face_hidden":  False,
+            "group_id":        None,
+            "group_size":      None,
+        }]
+    },
+}
+
+
+@app.post(
+    "/events/ingest/raw",
+    summary="Ingest Events (pipeline schema)",
+    tags=["Ingest"],
+    openapi_extra={"requestBody": {"content": {"application/json": {"examples": {"entry_event": _RAW_EXAMPLE}}}}},
+)
 async def ingest_raw(payload: dict, db=Depends(get_db)):
     """
-    Accept new-format events directly from the pipeline (JSONL schema).
-    Normalises to DB format and stores. Idempotent by event_id/queue_event_id.
+    Accept new-format events from analyse_cameras.py pipeline.
+    Normalises event_type (entry→ENTRY), uses visitor_id from Re-ID.
+    Idempotent by deterministic event_id.
     """
     return await ingest_raw_events(payload.get("events", []), db)
 
